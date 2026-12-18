@@ -6,6 +6,7 @@ declare namespace com {
             }
             export class CacheInterceptor {
                 public static INTERCEPTOR: okhttp3.Interceptor;
+                public static FORCE_MAX_AGE_INTERCEPTOR: okhttp3.Interceptor;
             }
             export class CacheUtils {
                 static removeCachedResponse(url: string, cache: okhttp3.Cache): void;

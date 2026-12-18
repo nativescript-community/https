@@ -212,9 +212,10 @@ public class AlamofireWrapper: NSObject {
             failure(nil, error)
             return
         }
-        
+
         var afRequest: DataRequest = session.request(request)
-        
+        let forceCacheMaxAge = RequestSerializer.forceCacheMaxAge(from: headers)
+
         // Store request for cancellation
         storeRequest(afRequest, id: requestId)
         
@@ -251,19 +252,23 @@ public class AlamofireWrapper: NSObject {
         let respQueue = responseQueue(mainThread: respMainThread)
         afRequest.response(queue: respQueue) { [weak self] response in
             guard let self = self else { return }
-            
+
             // Remove request from active list
             self.removeRequest(requestId)
-            
+
             // Get the HTTP response
             let httpResponse = response.response
-            
+
             if let error = response.error {
                 let nsError = self.createNSError(from: error, response: response.response, data: response.data)
                 failure(httpResponse, nsError)
                 return
             }
-            
+
+            if let maxAge = forceCacheMaxAge {
+                self.storeForcedResponse(response, maxAge: maxAge)
+            }
+
             // Deserialize response based on responseSerializer
             if let data = response.data {
                 success(httpResponse, data)
@@ -272,7 +277,7 @@ public class AlamofireWrapper: NSObject {
             }
         }
     }
-    
+
     // MARK: - Multipart Form Data
     
     // Clean API: New shorter method name for multipart upload
@@ -867,7 +872,8 @@ public class AlamofireWrapper: NSObject {
         
         // Start as data request to get headers quickly
         var afRequest: DataRequest = session.request(request)
-        
+        let forceCacheMaxAge = RequestSerializer.forceCacheMaxAge(from: headers)
+
         // Store request for cancellation
         storeRequest(afRequest, id: requestId)
         
@@ -910,6 +916,10 @@ public class AlamofireWrapper: NSObject {
                 return
             }
             
+            if let maxAge = forceCacheMaxAge {
+                self.storeForcedResponse(response, maxAge: maxAge)
+            }
+
             // Check content length to decide strategy
             let contentLength = response.response?.expectedContentLength ?? -1
             
@@ -944,7 +954,16 @@ public class AlamofireWrapper: NSObject {
     }
     
     // MARK: - Helper Methods
-    
+
+    /// `forceCacheMaxAge`: stores the response ourselves, rewritten to be fresh for `maxAge` seconds, once the request is done.
+    /// The `willCacheResponse` callback is not an option: URLSession never calls it for a response that forbids caching (`no-store`).
+    private func storeForcedResponse(_ response: AFDataResponse<Data?>, maxAge: Int) {
+        guard let urlRequest = response.request, urlRequest.httpMethod == "GET",
+              let httpResponse = response.response, let data = response.data,
+              let cached = ForceCache.cachedResponse(for: httpResponse, data: data, maxAge: maxAge) else { return }
+        (session.sessionConfiguration.urlCache ?? URLCache.shared).storeCachedResponse(cached, for: urlRequest)
+    }
+
     private func createNSError(from error: Error, response: HTTPURLResponse?, data: Data?) -> NSError {
         var userInfo: [String: Any] = [
             NSLocalizedDescriptionKey: error.localizedDescription
@@ -981,7 +1000,22 @@ public class RequestSerializer: NSObject {
     @objc public var allowsCellularAccess: Bool = true
     @objc public var httpShouldHandleCookies: Bool = true
     @objc public var cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy
-    
+
+    /// Internal header carrying the `forceCacheMaxAge` option (seconds). Read here, never sent to the server.
+    static let forceCacheMaxAgeHeader = "X-Https-Force-Cache-Max-Age"
+
+    static func isForceCacheMaxAgeHeader(_ name: String) -> Bool {
+        return name.caseInsensitiveCompare(forceCacheMaxAgeHeader) == .orderedSame
+    }
+
+    static func forceCacheMaxAge(from headers: NSDictionary?) -> Int? {
+        guard let headers = headers as? [String: String] else { return nil }
+        for (key, value) in headers where isForceCacheMaxAgeHeader(key) {
+            return Int(value)
+        }
+        return nil
+    }
+
     public func createRequest(
         url: URL,
         method: HTTPMethod,
@@ -997,11 +1031,11 @@ public class RequestSerializer: NSObject {
         
         // Add headers
         if let headers = headers as? [String: String] {
-            for (key, value) in headers {
+            for (key, value) in headers where !RequestSerializer.isForceCacheMaxAgeHeader(key) {
                 request.setValue(value, forHTTPHeaderField: key)
             }
         }
-        
+
         return request
     }
     
@@ -1053,6 +1087,43 @@ public class ResponseSerializer: NSObject {
 }
 
 
+
+// MARK: - Forced cache lifetime
+
+/// The response NSURLCache stores for a request made with the `forceCacheMaxAge` option: fresh for `maxAge` seconds,
+/// whatever the server said. With a `Date` and a `max-age` the default `useProtocolCachePolicy` serves it without the network.
+enum ForceCache {
+    static func cachedResponse(for response: HTTPURLResponse, data: Data, maxAge: Int) -> CachedURLResponse? {
+        guard response.statusCode == 200, let url = response.url else { return nil }
+        var headers: [String: String] = [:]
+        for (key, value) in response.allHeaderFields {
+            guard let name = key as? String, let text = value as? String else { continue }
+            switch name.lowercased() {
+            case "cache-control", "expires", "pragma", "vary", "age", "date",
+                 // a validator would revalidate once expired, and the 304 would drop the forced lifetime
+                 "etag", "last-modified",
+                 // the body NSURLSession hands over is already decoded: a stale header makes a cache read decode it again and fail
+                 "content-encoding", "content-length":
+                continue
+            default:
+                headers[name] = text
+            }
+        }
+        headers["Cache-Control"] = "max-age=\(maxAge)"
+        // the age of a stored response is counted from its Date
+        headers["Date"] = httpDate(Date())
+        guard let forced = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers) else { return nil }
+        return CachedURLResponse(response: forced, data: data, userInfo: nil, storagePolicy: .allowed)
+    }
+
+    private static func httpDate(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "GMT")
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        return formatter.string(from: date)
+    }
+}
 
 // MARK: - Event Monitor Wrapper
 

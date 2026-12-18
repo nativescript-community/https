@@ -1,6 +1,6 @@
 import { File, ImageSource, Utils } from '@nativescript/core';
 import { CacheOptions, HttpsFormDataParam, HttpsRequest, HttpsRequestOptions, HttpsResponse, HttpsSSLPinningOptions, HttpsResponseLegacy as IHttpsResponseLegacy } from '.';
-import { HttpResponseEncoding, getFilenameFromUrl, interceptors, networkInterceptors, parseJSON } from './request.common';
+import { FORCE_CACHE_MAX_AGE_HEADER, HttpResponseEncoding, getFilenameFromUrl, getForceCacheMaxAge, interceptors, networkInterceptors, parseJSON } from './request.common';
 export { addInterceptor, addNetworkInterceptor } from './request.common';
 
 // Error keys used by the Swift wrapper to maintain compatibility with AFNetworking
@@ -522,6 +522,11 @@ export function createRequest(opts: HttpsRequestOptions): HttpsRequest {
             // )
         );
     }
+    const forceCacheMaxAge = getForceCacheMaxAge(opts);
+    if (forceCacheMaxAge !== undefined) {
+        // read and removed by the native wrapper: never sent to the server
+        headers.setValueForKey(forceCacheMaxAge + '', FORCE_CACHE_MAX_AGE_HEADER);
+    }
 
     manager.requestSerializerWrapper.timeoutInterval = opts.timeout ? opts.timeout : 10;
 
@@ -709,7 +714,8 @@ export function createRequest(opts: HttpsRequestOptions): HttpsRequest {
                     const sizeThreshold = opts.downloadSizeThreshold !== undefined ? opts.downloadSizeThreshold : 1024 * 1024 * 10; // Default: always use file download
 
                     // Check if conditional download is requested (threshold set and not using early resolve)
-                    const useConditionalDownload = sizeThreshold >= 0 && !earlyResolve;
+                    // a forced cache lifetime needs a data task: only those go through the cache handler
+                    const useConditionalDownload = (sizeThreshold >= 0 || forceCacheMaxAge !== undefined) && !earlyResolve;
 
                     if (useConditionalDownload) {
                         // Use conditional download: check size and decide memory vs file

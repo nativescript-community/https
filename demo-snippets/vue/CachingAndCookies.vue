@@ -22,6 +22,7 @@
                     <Button text="Request with 'onlyCache' Policy" @tap="testOnlyCachePolicy" class="btn btn-primary" />
                     <Button text="Request with 'ignoreCache' Policy" @tap="testIgnoreCachePolicy" class="btn btn-primary" />
                     <Button text="Request with Default Policy" @tap="testDefaultCachePolicy" class="btn btn-primary" />
+                    <Button text="Request with forceCacheMaxAge (30s)" @tap="testForceCacheMaxAge" class="btn btn-primary" />
                     
                     <!-- Cache Operations -->
                     <Label class="h4 mt-20" text="Cache Operations" />
@@ -183,6 +184,24 @@ export default Vue.extend({
             }
         },
         
+        async testForceCacheMaxAge() {
+            try {
+                this.log('Testing "forceCacheMaxAge" (30s)...');
+                this.log('httpbin /uuid sends no cache headers: the same uuid twice means the 2nd came from the cache');
+
+                for (let index = 0; index < 2; index++) {
+                    const response = await Https.request({
+                        url: 'https://httpbin.org/uuid',
+                        method: 'GET',
+                        forceCacheMaxAge: 30
+                    });
+                    this.log(`Request ${index + 1}: ${JSON.stringify(await response.content.toJSONAsync())}`);
+                }
+            } catch (error) {
+                this.log(`✗ Request failed: ${error}`);
+            }
+        },
+
         async testDefaultCachePolicy() {
             try {
                 this.log('Testing default cache policy...');

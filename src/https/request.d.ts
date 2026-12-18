@@ -14,6 +14,10 @@ export interface CacheOptions {
     diskLocation: string;
     diskSize: number;
     memorySize?: number;
+    /**
+     * Android only.
+     * @deprecated acts on any GET carrying a `Cache-Control` request header, for the whole client. Use the per request `forceCacheMaxAge` option instead.
+     */
     forceCache?: boolean;
 }
 
@@ -69,6 +73,17 @@ export interface HttpsRequestOptions extends HttpRequestOptions {
 
     cachePolicy?: CachePolicy;
     nativeCachePolicy?: any;
+
+    /**
+     * Enforce caching of this request's response for N seconds, even if the server does not support it
+     * (no `Cache-Control` / `Expires`) or forbids it (`no-store`, `no-cache`...).
+     * The server's own cache headers are replaced by `Cache-Control: max-age=N`; requests without this option keep the server's cache semantics untouched.
+     * Needs a cache (see `setCache`) and only applies to GET requests and 200 responses.
+     * While the stored response is younger than N seconds it is served without any network call
+     * (`ignoreCache` skips the stored response, `noCache` disables the option).
+     * iOS: the system never hands a response the server marks `no-store` to the cache, so there it only works for the other cases.
+     */
+    forceCacheMaxAge?: number;
 
     /**
      * default to true. Android and iOS only store cookies in memory! it will be cleared after an app restart

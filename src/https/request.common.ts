@@ -42,3 +42,21 @@ export const networkInterceptors = [];
 export function addNetworkInterceptor(interceptor) {
     networkInterceptors.push(interceptor);
 }
+
+/**
+ * Internal request header carrying `forceCacheMaxAge` to the native layer.
+ * Android: read and stripped by `CacheInterceptor.FORCE_MAX_AGE_INTERCEPTOR`. iOS does not use it.
+ */
+export const FORCE_CACHE_MAX_AGE_HEADER = 'X-Https-Force-Cache-Max-Age';
+
+/**
+ * Returns the whole number of seconds to force, or undefined when the option is not usable
+ * (not set, not a finite number >= 0, not a GET, or `noCache` which asks for nothing to be stored).
+ */
+export function getForceCacheMaxAge(opts: { cachePolicy?: string; forceCacheMaxAge?: number; method?: string }): number | undefined {
+    const seconds = opts.forceCacheMaxAge;
+    if (typeof seconds !== 'number' || !isFinite(seconds) || seconds < 0 || opts.cachePolicy === 'noCache' || (opts.method && opts.method.toUpperCase() !== 'GET')) {
+        return undefined;
+    }
+    return Math.floor(seconds);
+}

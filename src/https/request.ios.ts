@@ -1,6 +1,6 @@
 import { File, ImageSource, Utils } from '@nativescript/core';
 import { CacheOptions, HttpsFormDataParam, HttpsRequest, HttpsRequestOptions, HttpsResponse, HttpsSSLPinningOptions, HttpsResponseLegacy as IHttpsResponseLegacy } from '.';
-import { HttpResponseEncoding, getFilenameFromUrl, parseJSON } from './request.common';
+import { HttpResponseEncoding, getFilenameFromUrl, getForceCacheMaxAge, parseJSON } from './request.common';
 export { HttpResponseEncoding, addInterceptor, addNetworkInterceptor } from './request.common';
 
 let cache: NSURLCache;
@@ -43,9 +43,74 @@ export function getManager(): AFHTTPSessionManager {
     return manager;
 }
 
+type WillCacheBlock = (session: NSURLSession, task: NSURLSessionDataTask, cacheResponse: NSCachedURLResponse) => NSCachedURLResponse;
+interface WillCacheState {
+    // taskIdentifier -> seconds, tasks made with `forceCacheMaxAge`
+    forced: Map<number, number>;
+    // tasks made with `cachePolicy: 'noCache'`
+    noCache: Set<number>;
+    // block set by the app with `getManager().setDataTaskWillCacheResponseBlock`
+    userBlock?: WillCacheBlock;
+}
+const willCacheStates = new WeakMap<AFHTTPSessionManager, WillCacheState>();
+
+// headers a stored response must not keep: the body is stored already decoded, and a validator would
+// make the expired entry revalidate, a 304 then dropping the forced lifetime
+const FORCED_DROPPED_HEADERS = ['cache-control', 'expires', 'pragma', 'vary', 'age', 'date', 'etag', 'last-modified', 'content-encoding', 'content-length'];
+
+function forceCachedResponse(cacheResponse: NSCachedURLResponse, maxAge: number) {
+    const response = cacheResponse.response;
+    if (!(response instanceof NSHTTPURLResponse) || response.statusCode !== 200) {
+        return cacheResponse;
+    }
+    const headers = NSMutableDictionary.dictionary<string, string>();
+    response.allHeaderFields.enumerateKeysAndObjectsUsingBlock((key: string, value: string) => {
+        if (!FORCED_DROPPED_HEADERS.includes(key.toLowerCase())) {
+            headers.setValueForKey(value, key);
+        }
+    });
+    headers.setValueForKey(`max-age=${maxAge}`, 'Cache-Control');
+    // the age of a stored response is counted from its Date
+    headers.setValueForKey(new Date().toUTCString(), 'Date');
+    const forced = NSHTTPURLResponse.alloc().initWithURLStatusCodeHTTPVersionHeaderFields(response.URL, 200, 'HTTP/1.1', headers);
+    return NSCachedURLResponse.alloc().initWithResponseDataUserInfoStoragePolicy(forced, cacheResponse.data, cacheResponse.userInfo, NSURLCacheStoragePolicy.Allowed);
+}
+
+/**
+ * The manager has a single will-cache block: ours is installed once and serves `noCache` and `forceCacheMaxAge` tasks.
+ * The app's own block, set later through the manager, is kept and called for every other task.
+ */
+function getWillCacheState(sessionManager: AFHTTPSessionManager) {
+    let state = willCacheStates.get(sessionManager);
+    if (!state) {
+        const currentState: WillCacheState = { forced: new Map(), noCache: new Set() };
+        state = currentState;
+        willCacheStates.set(sessionManager, currentState);
+        const setNativeBlock = sessionManager.setDataTaskWillCacheResponseBlock;
+        setNativeBlock.call(sessionManager, (session, task, cacheResponse) => {
+            const identifier = task.taskIdentifier;
+            if (currentState.noCache.has(identifier)) {
+                return null;
+            }
+            const maxAge = currentState.forced.get(identifier);
+            if (maxAge !== undefined) {
+                return forceCachedResponse(cacheResponse, maxAge);
+            }
+            return currentState.userBlock ? currentState.userBlock(session, task, cacheResponse) : cacheResponse;
+        });
+        sessionManager.setDataTaskWillCacheResponseBlock = (block) => {
+            currentState.userBlock = block;
+        };
+    }
+    return state;
+}
+// NSURLSession looks up its delegate's methods when it is created: a block set after the first task is never called
+getWillCacheState(manager);
+
 export function enableSSLPinning(options: HttpsSSLPinningOptions) {
     const url = NSURL.URLWithString(options.host);
     manager = AFHTTPSessionManager.alloc().initWithSessionConfiguration(configuration).initWithBaseURL(url);
+    getWillCacheState(manager);
     if (!policies.secure) {
         policies.secure = AFSecurityPolicy.policyWithPinningMode(AFSSLPinningMode.PublicKey);
         policies.secure.allowInvalidCertificates = Utils.isDefined(options.allowInvalidCertificates) ? options.allowInvalidCertificates : false;
@@ -386,7 +451,7 @@ export function createRequest(opts: HttpsRequestOptions, useLegacy: boolean = tr
     if (opts.cachePolicy) {
         switch (opts.cachePolicy) {
             case 'noCache':
-                manager.setDataTaskWillCacheResponseBlock((session, task, cacheResponse) => null);
+                // nothing is stored: the will-cache block of the task returns null
                 break;
             case 'offlineCache':
             case 'onlyCache':
@@ -420,6 +485,25 @@ export function createRequest(opts: HttpsRequestOptions, useLegacy: boolean = tr
 
     manager.requestSerializer.timeoutInterval = opts.timeout ? opts.timeout : 10;
 
+    const forceCacheMaxAge = cache ? getForceCacheMaxAge(opts) : undefined;
+    const willCacheState = opts.cachePolicy === 'noCache' || forceCacheMaxAge !== undefined ? getWillCacheState(manager) : undefined;
+    function trackTask(newTask: NSURLSessionTask) {
+        if (!willCacheState) {
+            return;
+        }
+        if (opts.cachePolicy === 'noCache') {
+            willCacheState.noCache.add(newTask.taskIdentifier);
+        } else {
+            willCacheState.forced.set(newTask.taskIdentifier, forceCacheMaxAge);
+        }
+    }
+    function untrackTask(oldTask: NSURLSessionTask) {
+        if (willCacheState && oldTask) {
+            willCacheState.noCache.delete(oldTask.taskIdentifier);
+            willCacheState.forced.delete(oldTask.taskIdentifier);
+        }
+    }
+
     const progress = opts.onProgress
         ? (progress: NSProgress) => {
               if (opts.progressOnMainThread === false || (opts.progressOnMainThread === undefined && opts.responseOnMainThread === false)) {
@@ -447,6 +531,7 @@ export function createRequest(opts: HttpsRequestOptions, useLegacy: boolean = tr
         run(resolve, reject) {
             const success = function (task: NSURLSessionDataTask, data?: any) {
                 clearRunningRequest();
+                untrackTask(task);
                 // TODO: refactor this code with failure one.
                 const contentLength = task.countOfBytesReceived;
                 const content = useLegacy ? new HttpsResponseLegacy(data, contentLength, opts.url) : getData(data);
@@ -480,6 +565,7 @@ export function createRequest(opts: HttpsRequestOptions, useLegacy: boolean = tr
             };
             const failure = function (task: NSURLSessionDataTask, error: any) {
                 clearRunningRequest();
+                untrackTask(task);
                 AFFailure(resolve, reject, task, error, useLegacy, opts.url);
             };
             if (type.startsWith('multipart/form-data')) {
@@ -583,6 +669,7 @@ export function createRequest(opts: HttpsRequestOptions, useLegacy: boolean = tr
                     dict = NSJSONSerialization.JSONObjectWithDataOptionsError(NSString.stringWithString(opts.content).dataUsingEncoding(NSUTF8StringEncoding), 0 as any);
                 }
                 task = manager.dataTaskWithHTTPMethodURLStringParametersHeadersUploadProgressDownloadProgressSuccessFailure(opts.method, opts.url, dict, headers, progress, progress, success, failure);
+                trackTask(task);
                 task.resume();
             }
             if (task && tag) {

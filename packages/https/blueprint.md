@@ -121,6 +121,27 @@ Https.setCache({
 /// later on when calling your request you can use the cachePolicy option
 ```
 
+### Forcing a cache lifetime
+
+Some servers send no cache headers (or forbid caching) for answers you know are stable. Set `forceCacheMaxAge` (seconds) on a request to cache its response for that long anyway, on Android and iOS:
+
+```typescript
+await Https.request({
+    url: 'https://api.example.com/lines?cell=42',
+    method: 'GET',
+    forceCacheMaxAge: 60 * 60 // fresh for 1 hour, then asks the network again
+});
+```
+
+-   The server's own cache headers are replaced by `Cache-Control: max-age=N` before the response is stored (`Pragma`, `Expires` and `Vary` are dropped too; on iOS also `ETag`/`Last-Modified`, `Age` and `Content-Encoding`/`Content-Length`, as the stored body is already decoded, and the `Date` is set to the time of storage). Requests without the option keep the server's cache semantics untouched.
+-   While the stored response is younger than N seconds it is served without any network call, also after an app restart and offline. Then the next request goes to the network again.
+-   It needs a cache (`setCache`), and only applies to `GET` requests and `200` responses.
+-   `cachePolicy` still wins: `ignoreCache` skips the stored response (the new one is stored again), `noCache` disables the option.
+-   Android: the option is carried by an internal header (`X-Https-Force-Cache-Max-Age`) which never reaches the server.
+-   iOS: the system never hands a response the server marks `no-store` to the cache, so the option only works for responses without cache headers or with a cache lifetime.
+-   iOS: the plugin installs one `setDataTaskWillCacheResponseBlock` on the manager when it is created (the system reads it only then). A block you set later with `getManager().setDataTaskWillCacheResponseBlock` is kept and called for the other requests.
+-   It replaces the `forceCache` cache option (Android only, acts on any request carrying a `Cache-Control` header), which is deprecated but still works.
+
 ### Multipart form data
 
 If you set the `Content-Type` header to `"multipart/form-data"` the request body will be evaluated as a multipart form data. Each body parameter is expected to be in this format:
@@ -151,6 +172,7 @@ import { HttpRequestOptions } from 'tns-core-modules/http';
 export interface HttpsRequestOptions extends HTTPOptions {
     useLegacy?: boolean;
     cachePolicy?: 'noCache' | 'onlyCache' | 'ignoreCache';
+    forceCacheMaxAge?: number;
     onProgress?: (current: number, total: number) => void;
 }
 ```
@@ -167,6 +189,7 @@ export interface HttpsRequestOptions extends HTTPOptions {
 | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `useLegacy?: boolean`                                   | Default: `false`. [IOS only] set to true in order to get the response data (when status >= 300)in the `content` directly instead of `response.body.content`. |
 | `cachePolicy?: 'noCache'                                | 'onlyCache'                                                                                                                                                  | 'ignoreCache'` | Set the cache policy to use with that request. This only works with GET requests for now. |
+| `forceCacheMaxAge?: number`                             | Enforce caching of the response for N seconds, even if the server forbids it or sends no cache headers. See [Forcing a cache lifetime](#forcing-a-cache-lifetime). |
 | `onProgress?: (current: number, total: number) => void` | [IOS only] Set the progress callback.                                                                                                                        |
 
 ## Webpack / bundling

@@ -1,7 +1,7 @@
 import { File, ImageSource } from '@nativescript/core';
 import { CacheOptions, HttpsFormDataParam, HttpsRequest, HttpsRequestOptions, HttpsSSLPinningOptions, HttpsResponseLegacy as IHttpsResponseLegacy } from '.';
 
-import { HttpResponseEncoding, getFilenameFromUrl, interceptors, networkInterceptors, parseJSON } from './request.common';
+import { FORCE_CACHE_MAX_AGE_HEADER, HttpResponseEncoding, getFilenameFromUrl, getForceCacheMaxAge, interceptors, networkInterceptors, parseJSON } from './request.common';
 export { HttpResponseEncoding, addInterceptor, addNetworkInterceptor } from './request.common';
 
 interface Ipeer {
@@ -390,6 +390,7 @@ export function getClient(opts: Partial<HttpsRequestOptions> = {}, reload: boole
 
     if (cache) {
         builder.cache(cache);
+        builder.addNetworkInterceptor(com.nativescript.https.CacheInterceptor.FORCE_MAX_AGE_INTERCEPTOR);
         if (forceCache) {
             builder.addInterceptor(com.nativescript.https.CacheInterceptor.INTERCEPTOR);
         }
@@ -487,6 +488,11 @@ export function createRequest(opts: HttpsRequestOptions, useLegacy: boolean = tr
                 request.addHeader(key, opts.headers[key] as any);
             }
         });
+    }
+
+    const forceCacheMaxAge = cache ? getForceCacheMaxAge(opts) : undefined;
+    if (forceCacheMaxAge !== undefined) {
+        request.header(FORCE_CACHE_MAX_AGE_HEADER, forceCacheMaxAge + '');
     }
 
     if (opts.cachePolicy) {

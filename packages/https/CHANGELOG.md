@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [4.2.0](https://github.com/nativescript-community/https/compare/v4.1.36...v4.2.0) (2026-12-20)
+
+### Features
+
+* forceCacheMaxAge request option to enforce a cache lifetime ([#113](https://github.com/nativescript-community/https/issues/113)) ([4fcdd09](https://github.com/nativescript-community/https/commit/4fcdd09bacf6081e58af0bf601ca777e4f0890bf))
+
 ## [4.1.36](https://github.com/nativescript-community/https/compare/v4.1.35...v4.1.36) (2026-10-22)
 
 ### Bug Fixes

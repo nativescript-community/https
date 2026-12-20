@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [5.1.0](https://github.com/nativescript-community/https/compare/v5.0.1...v5.1.0) (2026-12-20)
+
+### Features
+
+* forceCacheMaxAge request option to enforce a cache lifetime ([#114](https://github.com/nativescript-community/https/issues/114)) ([66caae2](https://github.com/nativescript-community/https/commit/66caae2fe07a0468e7a5821609ae09b010ebda5c))
+
 ## [5.0.1](https://github.com/nativescript-community/https/compare/v5.0.0...v5.0.1) (2026-10-22)
 
 ### Bug Fixes

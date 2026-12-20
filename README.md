@@ -54,6 +54,7 @@
 		* [useLegacy](#uselegacy)
 		* [Cookie](#cookie)
 		* [Enabling Cache](#enabling-cache)
+		* [Forcing a cache lifetime](#forcing-a-cache-lifetime)
 		* [Multipart form data](#multipart-form-data)
 		* [Options](#options)
 	* [Webpack / bundling](#webpack--bundling)

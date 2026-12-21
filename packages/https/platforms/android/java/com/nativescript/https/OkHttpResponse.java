@@ -195,7 +195,7 @@ public class OkHttpResponse {
     }
 
     private File responseBodyToFile(String filePath, OkHttpResponse response,
-            OkHttpResponseProgressCallback progressCallback) throws Exception {
+            OkHttpResponseProgressCallback progressCallback, boolean append) throws Exception {
         BufferedInputStream input = null;
         OutputStream output = null;
         try {
@@ -204,7 +204,7 @@ public class OkHttpResponse {
             input = new BufferedInputStream(is);
 
             final File file = new File(filePath);
-            output = new FileOutputStream(file);
+            output = new FileOutputStream(file, append);
 
             byte[] data = new byte[1024];
             long contentLength = response.responseBody.contentLength();
@@ -279,17 +279,24 @@ public class OkHttpResponse {
     }
 
     public File toFile(String filePath) throws Exception {
-        return responseBodyToFile(filePath, this, progressCallback);
+        return responseBodyToFile(filePath, this, progressCallback, false);
     }
 
     public void toFileAsync(final String filePath, final OkHttpResponseAsyncCallback callback) {
+        toFileAsync(filePath, false, callback);
+    }
+
+    /**
+     * @param append add to the end of the file instead of replacing it: a failed download leaves its bytes in the file, a later ranged response can go after them
+     */
+    public void toFileAsync(final String filePath, final boolean append, final OkHttpResponseAsyncCallback callback) {
         final OkHttpResponse fme = this;
         Thread thread = new Thread(new Runnable() {
             @Override
             public void run() {
                 try {
                     // Log.d(TAG, "toFileAsync run ");
-                    final File result = responseBodyToFile(filePath, fme, progressCallback);
+                    final File result = responseBodyToFile(filePath, fme, progressCallback, append);
                     if (runOnMainThread) {
                         getMainHandler().post(new Runnable() {
                             @Override

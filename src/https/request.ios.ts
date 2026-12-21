@@ -1,6 +1,19 @@
 import { File, ImageSource, Utils } from '@nativescript/core';
 import { CacheOptions, HttpsFormDataParam, HttpsRequest, HttpsRequestOptions, HttpsResponse, HttpsSSLPinningOptions, HttpsResponseLegacy as IHttpsResponseLegacy } from '.';
-import { FORCE_CACHE_MAX_AGE_HEADER, HttpResponseEncoding, getFilenameFromUrl, getForceCacheMaxAge, interceptors, networkInterceptors, parseJSON } from './request.common';
+import {
+    FORCE_CACHE_MAX_AGE_HEADER,
+    HttpResponseEncoding,
+    RESUME_STATE_EXTENSION,
+    getFilenameFromUrl,
+    getForceCacheMaxAge,
+    getResumeRequest,
+    getResumeResponse,
+    interceptors,
+    networkInterceptors,
+    parseJSON,
+    removeIfExists,
+    startResumeDownload
+} from './request.common';
 export { addInterceptor, addNetworkInterceptor } from './request.common';
 
 // Error keys used by the Swift wrapper to maintain compatibility with AFNetworking
@@ -353,8 +366,12 @@ class HttpsResponseLegacy implements IHttpsResponseLegacy {
                 destinationFilePath = getFilenameFromUrl(this.url);
             }
 
+            // the body of a `resumeFile` download is already at its path
+            if (this.tempFilePath && this.tempFilePath === destinationFilePath) {
+                resolve(File.fromPath(destinationFilePath));
+            }
             // If we have a temp file, move it to destination (efficient, no memory copy)
-            if (this.tempFilePath) {
+            else if (this.tempFilePath) {
                 try {
                     const fileManager = NSFileManager.defaultManager;
                     const destURL = NSURL.fileURLWithPath(destinationFilePath);
@@ -454,16 +471,30 @@ function AFFailure(resolve, reject, httpResponse: NSHTTPURLResponse, error: NSEr
 
 const runningRequests: { [k: string]: string } = {}; // Maps tag to request ID
 
+// `resumeFile` downloads are made of several requests: a cancel between two of them must stop the next one
+const resumeDownloads = new Map<string, { cancelled: boolean }>();
+
+function cancelRequestId(requestId: string) {
+    const resumeDownload = resumeDownloads.get(requestId);
+    if (resumeDownload) {
+        resumeDownload.cancelled = true;
+    }
+    manager.cancelRequest(requestId);
+}
+
+// size of the ranged requests a `resumeFile` is downloaded with: a failure only loses the chunk in progress
+const RESUME_CHUNK_SIZE = 4 * 1024 * 1024;
+
 export function cancelRequest(tag: string) {
     const requestId = runningRequests[tag];
     if (requestId) {
-        manager.cancelRequest(requestId);
+        cancelRequestId(requestId);
     }
 }
 
 export function cancelAllRequests() {
     Object.values(runningRequests).forEach((requestId) => {
-        manager.cancelRequest(requestId);
+        cancelRequestId(requestId);
     });
 }
 
@@ -550,6 +581,115 @@ export function createRequest(opts: HttpsRequestOptions): HttpsRequest {
             delete runningRequests[tag];
         }
     }
+    function reportResumeProgress(current: number, total: number) {
+        if (opts.progressOnMainThread === false || (opts.progressOnMainThread === undefined && opts.responseOnMainThread === false)) {
+            opts.onProgress(current, total);
+        } else {
+            Utils.dispatchToMainThread(() => opts.onProgress(current, total));
+        }
+    }
+
+    function getResponseHeaders(response: NSHTTPURLResponse) {
+        const responseHeaders: { [k: string]: string } = {};
+        response?.allHeaderFields?.enumerateKeysAndObjectsUsingBlock((key: string, value: string) => (responseHeaders[key] = value));
+        return responseHeaders;
+    }
+
+    /**
+     * Downloads `opts.resumeFile` with ranged requests of RESUME_CHUNK_SIZE bytes, each added to the file once complete:
+     * what a failure leaves in the file is always a whole number of chunks, which the next request goes on after.
+     */
+    async function downloadResumeFile(): Promise<HttpsResponse> {
+        const resumeFile = opts.resumeFile;
+        const chunkFile = resumeFile + '.chunk';
+        const state = { cancelled: false };
+        resumeDownloads.set(requestId, state);
+        let totalLength: number;
+        let lastResponse: NSHTTPURLResponse;
+        try {
+            while (true) {
+                if (state.cancelled) {
+                    throw new Error('cancelled');
+                }
+                const { offset, headers: resumeHeaders } = getResumeRequest(resumeFile);
+                const chunkHeaders = NSMutableDictionary.dictionary<string, any>();
+                Object.keys(heads).forEach((key) => heads[key] && chunkHeaders.setValueForKey(heads[key], key));
+                Object.keys(resumeHeaders).forEach((key) => chunkHeaders.setValueForKey(resumeHeaders[key], key));
+                chunkHeaders.setValueForKey(`bytes=${offset}-${offset + RESUME_CHUNK_SIZE - 1}`, 'Range');
+                removeIfExists(chunkFile);
+                const response = await new Promise<NSHTTPURLResponse>((resolveChunk, rejectChunk) => {
+                    manager.downloadToFile(
+                        opts.url,
+                        chunkFile,
+                        chunkHeaders,
+                        requestId,
+                        NSNumber.numberWithBool(opts.responseOnMainThread) as any as NSNumber,
+                        NSNumber.numberWithBool(opts.progressOnMainThread) as any as NSNumber,
+                        opts.onProgress ? (chunkProgress: NSProgress) => reportResumeProgress(offset + chunkProgress.completedUnitCount, totalLength ?? -1) : null,
+                        (httpResponse) => resolveChunk(httpResponse),
+                        (httpResponse, error) => rejectChunk(error)
+                    );
+                });
+                lastResponse = response;
+                const statusCode = response.statusCode;
+                const responseHeaders = getResponseHeaders(response);
+                const chunkSize = File.exists(chunkFile) ? File.fromPath(chunkFile).size : 0;
+                const started = startResumeDownload(resumeFile, offset, statusCode, responseHeaders, chunkSize);
+                if (!started) {
+                    // an error status: the body is the error, like for any other request
+                    const errorData = File.exists(chunkFile) ? (NSData.dataWithContentsOfFile(chunkFile) as any) : null;
+                    removeIfExists(chunkFile);
+                    return {
+                        statusCode,
+                        contentLength: chunkSize,
+                        content: new HttpsResponseLegacy(errorData, chunkSize, opts.url),
+                        get headers() {
+                            return responseHeaders;
+                        }
+                    } as HttpsResponse;
+                }
+                let complete: boolean;
+                if (started.append) {
+                    totalLength = getResumeResponse(statusCode, responseHeaders, offset).totalLength;
+                    if (!File.exists(resumeFile)) {
+                        NSFileManager.defaultManager.createFileAtPathContentsAttributes(resumeFile, null, null);
+                    }
+                    const handle = NSFileHandle.fileHandleForWritingToURLError(NSURL.fileURLWithPath(resumeFile));
+                    try {
+                        handle.seekToEndOfFile();
+                        handle.writeDataError(NSData.dataWithContentsOfFile(chunkFile));
+                    } finally {
+                        handle.closeAndReturnError();
+                    }
+                    removeIfExists(chunkFile);
+                    complete = totalLength !== undefined ? offset + chunkSize >= totalLength : chunkSize < RESUME_CHUNK_SIZE;
+                } else {
+                    // the server sent the whole file: no range support or the file changed
+                    totalLength = chunkSize;
+                    NSFileManager.defaultManager.moveItemAtURLToURLError(NSURL.fileURLWithPath(chunkFile), NSURL.fileURLWithPath(resumeFile));
+                    complete = true;
+                }
+                if (complete) {
+                    break;
+                }
+            }
+        } finally {
+            resumeDownloads.delete(requestId);
+            removeIfExists(chunkFile);
+        }
+        removeIfExists(resumeFile + RESUME_STATE_EXTENSION);
+        const contentLength = File.fromPath(resumeFile).size;
+        const lastHeaders = getResponseHeaders(lastResponse);
+        return {
+            statusCode: lastResponse.statusCode,
+            contentLength,
+            content: new HttpsResponseLegacy(null, contentLength, opts.url, resumeFile),
+            get headers() {
+                return lastHeaders;
+            }
+        } as HttpsResponse;
+    }
+
     return {
         get nativeRequest() {
             return null; // We no longer expose the task
@@ -557,7 +697,7 @@ export function createRequest(opts: HttpsRequestOptions): HttpsRequest {
         cancel: () => {
             const rid = runningRequests[tag];
             if (rid) {
-                manager.cancelRequest(rid);
+                cancelRequestId(rid);
             }
         },
         run(resolve, reject) {
@@ -707,8 +847,26 @@ export function createRequest(opts: HttpsRequestOptions): HttpsRequest {
                     dict = NSJSONSerialization.JSONObjectWithDataOptionsError(NSString.stringWithString(opts.content).dataUsingEncoding(NSUTF8StringEncoding), 0 as any);
                 }
 
+                if (opts.resumeFile) {
+                    if (opts.method !== 'GET') {
+                        throw new Error('resumeFile needs a GET request');
+                    }
+                    if (tag) {
+                        runningRequests[tag] = requestId;
+                    }
+                    downloadResumeFile().then(
+                        (response) => {
+                            clearRunningRequest();
+                            resolve(response);
+                        },
+                        (error) => {
+                            clearRunningRequest();
+                            reject(error);
+                        }
+                    );
+                }
                 // For GET requests, decide between memory and file download
-                if (opts.method === 'GET') {
+                else if (opts.method === 'GET') {
                     // Check if early resolution is requested
                     const earlyResolve = opts.earlyResolve === true;
                     const sizeThreshold = opts.downloadSizeThreshold !== undefined ? opts.downloadSizeThreshold : 1024 * 1024 * 10; // Default: always use file download

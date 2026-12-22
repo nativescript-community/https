@@ -55,7 +55,6 @@
 		* [Cookie](#cookie)
 		* [Enabling Cache](#enabling-cache)
 		* [Forcing a cache lifetime](#forcing-a-cache-lifetime)
-		* [Resuming a download](#resuming-a-download)
 		* [Multipart form data](#multipart-form-data)
 		* [Options](#options)
 	* [Webpack / bundling](#webpack--bundling)
@@ -246,30 +245,6 @@ await Https.request({
 -   The option is carried by an internal header (`X-Https-Force-Cache-Max-Age`) which never reaches the server.
 -   It replaces the `forceCache` cache option (Android only, acts on any request carrying a `Cache-Control` header), which is deprecated but still works.
 
-### Resuming a download
-
-For a big file on a flaky connection, set `resumeFile` (a `GET` with the legacy response) to download into a partial file that a later request goes on with:
-
-```typescript
-const partialFile = path.join(knownFolders.temp().path, 'model.partial');
-const response = await Https.request({
-    url: 'https://example.com/big-file.bin',
-    method: 'GET',
-    resumeFile: partialFile,
-    timeout: 30,
-    onProgress: (current, total) => console.log(current, total) // counts the bytes already downloaded
-});
-await response.content.toFile(path.join(knownFolders.documents().path, 'big-file.bin')); // moves the partial file once the body is complete
-```
-
-If the request or the body fails (timeout, lost connection), the bytes received stay in `partialFile` and the next request with the same `resumeFile` sends `Range` / `If-Range` to go on after them.
-
--   The server must send an `ETag` (or `Last-Modified`) and honour `Range`. When it answers `200` instead of `206` (the file changed, or no range support) the file is written again from the start. A `416` removes the partial file: the next request starts again.
--   `contentLength` is the size of the whole file and `onProgress` counts from the start of the file, not of the request.
--   The plugin keeps the `ETag` in `resumeFile + '.resume'`. Delete both files to abandon a download.
--   `Accept-Encoding: identity` is sent: the offsets are counted in bytes of the file, which a compressed body would not match.
--   Android: the body is written by `toFile`, so the failure of the body is the rejection of `toFile`. iOS: the file is downloaded by `request` itself with ranged requests of 4 MB (a failure only loses the chunk in progress), so `request` rejects.
-
 ### Multipart form data
 
 If you set the `Content-Type` header to `"multipart/form-data"` the request body will be evaluated as a multipart form data. Each body parameter is expected to be in this format:
@@ -301,7 +276,6 @@ export interface HttpsRequestOptions extends HTTPOptions {
     useLegacy?: boolean;
     cachePolicy?: 'noCache' | 'onlyCache' | 'ignoreCache';
     forceCacheMaxAge?: number;
-    resumeFile?: string;
     onProgress?: (current: number, total: number) => void;
 }
 ```
@@ -319,7 +293,6 @@ export interface HttpsRequestOptions extends HTTPOptions {
 | `useLegacy?: boolean`                                   | Default: `false`. [IOS only] set to true in order to get the response data (when status >= 300)in the `content` directly instead of `response.body.content`. |
 | `cachePolicy?: 'noCache'                                | 'onlyCache'                                                                                                                                                  | 'ignoreCache'` | Set the cache policy to use with that request. This only works with GET requests for now. |
 | `forceCacheMaxAge?: number`                             | Enforce caching of the response for N seconds, even if the server forbids it or sends no cache headers. See [Forcing a cache lifetime](#forcing-a-cache-lifetime). |
-| `resumeFile?: string`                                   | Download into this partial file and go on with it after a failure. See [Resuming a download](#resuming-a-download). |
 | `onProgress?: (current: number, total: number) => void` | [IOS only] Set the progress callback.                                                                                                                        |
 
 

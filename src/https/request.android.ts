@@ -1,7 +1,20 @@
 import { File, ImageSource } from '@nativescript/core';
 import { CacheOptions, HttpsFormDataParam, HttpsRequest, HttpsRequestOptions, HttpsSSLPinningOptions, HttpsResponseLegacy as IHttpsResponseLegacy } from '.';
 
-import { FORCE_CACHE_MAX_AGE_HEADER, HttpResponseEncoding, getFilenameFromUrl, getForceCacheMaxAge, interceptors, networkInterceptors, parseJSON } from './request.common';
+import {
+    FORCE_CACHE_MAX_AGE_HEADER,
+    HttpResponseEncoding,
+    RESUME_STATE_EXTENSION,
+    getFilenameFromUrl,
+    getForceCacheMaxAge,
+    getResumeRequest,
+    interceptors,
+    networkInterceptors,
+    offsetProgress,
+    parseJSON,
+    removeIfExists,
+    startResumeDownload
+} from './request.common';
 export { HttpResponseEncoding, addInterceptor, addNetworkInterceptor } from './request.common';
 
 interface Ipeer {
@@ -57,12 +70,20 @@ export function getManager() {
 let _timeout = 10;
 let _cookiesEnabled = true;
 
+interface ResumeInfo {
+    file: string;
+    // bytes of the partial file the body is added to: 0 when the file is written again from the start
+    offset: number;
+    append: boolean;
+}
+
 class HttpsResponseLegacy implements IHttpsResponseLegacy {
     private callback?: com.nativescript.https.OkHttpResponse.OkHttpResponseAsyncCallback;
     constructor(
         private response: com.nativescript.https.OkHttpResponse,
         private tag: string,
-        private url: string
+        private url: string,
+        private resume?: ResumeInfo
     ) {}
 
     get contentLength() {
@@ -195,6 +216,9 @@ class HttpsResponseLegacy implements IHttpsResponseLegacy {
         if (!destinationFilePath) {
             destinationFilePath = getFilenameFromUrl(this.url);
         }
+        if (this.resume) {
+            return this.resumeToFile(destinationFilePath);
+        }
         return new Promise((resolve, reject) => {
             this.getOrCreateCloseCallback();
             this.response.toFileAsync(destinationFilePath, this.getCallback(resolve, reject));
@@ -202,6 +226,24 @@ class HttpsResponseLegacy implements IHttpsResponseLegacy {
             this.file = File.fromPath(destinationFilePath);
             return this.file;
         });
+    }
+
+    private async resumeToFile(destinationFilePath: string) {
+        const { append, file: partialFile } = this.resume;
+        // a failure leaves the received bytes in `partialFile` for the next request
+        await new Promise((resolve, reject) => {
+            this.getOrCreateCloseCallback();
+            this.response.toFileAsync(partialFile, append, this.getCallback(resolve, reject));
+        });
+        if (partialFile !== destinationFilePath) {
+            removeIfExists(destinationFilePath);
+            if (!new java.io.File(partialFile).renameTo(new java.io.File(destinationFilePath))) {
+                throw new Error(`cannot move ${partialFile} to ${destinationFilePath}`);
+            }
+        }
+        removeIfExists(partialFile + RESUME_STATE_EXTENSION);
+        this.file = File.fromPath(destinationFilePath);
+        return this.file;
     }
 }
 
@@ -490,6 +532,16 @@ export function createRequest(opts: HttpsRequestOptions, useLegacy: boolean = tr
         });
     }
 
+    let resumeOffset = 0;
+    if (opts.resumeFile) {
+        if (!useLegacy || (opts.method && opts.method !== 'GET')) {
+            throw new Error('resumeFile needs a GET request with the legacy response');
+        }
+        const resumeRequest = getResumeRequest(opts.resumeFile);
+        resumeOffset = resumeRequest.offset;
+        Object.keys(resumeRequest.headers).forEach((key) => request.header(key, resumeRequest.headers[key]));
+    }
+
     const forceCacheMaxAge = cache ? getForceCacheMaxAge(opts) : undefined;
     if (forceCacheMaxAge !== undefined) {
         request.header(FORCE_CACHE_MAX_AGE_HEADER, forceCacheMaxAge + '');
@@ -641,6 +693,20 @@ export function createRequest(opts: HttpsRequestOptions, useLegacy: boolean = tr
                             };
                             if (useLegacy) {
                                 const nResponse = new OkHttpResponse(responseBody);
+                                let resume: ResumeInfo;
+                                let contentLength = nResponse.contentLength();
+                                if (opts.resumeFile) {
+                                    try {
+                                        const started = startResumeDownload(opts.resumeFile, resumeOffset, statusCode, getHeaders(), contentLength);
+                                        if (started) {
+                                            resume = { file: opts.resumeFile, offset: started.offset, append: started.append };
+                                            contentLength = started.contentLength;
+                                        }
+                                    } catch (resumeError) {
+                                        responseBody.close();
+                                        throw resumeError;
+                                    }
+                                }
                                 if (opts.responseOnMainThread === false) {
                                     nResponse.runOnMainThread = false;
                                 }
@@ -649,14 +715,14 @@ export function createRequest(opts: HttpsRequestOptions, useLegacy: boolean = tr
                                 }
                                 if (opts.onProgress) {
                                     nResponse.progressCallback = new OkHttpResponse.OkHttpResponseProgressCallback({
-                                        onProgress: opts.onProgress
+                                        onProgress: offsetProgress(opts.onProgress, () => resume?.offset ?? 0)
                                     });
                                 }
 
                                 resolve({
                                     response,
-                                    content: new HttpsResponseLegacy(nResponse, tag, opts.url),
-                                    contentLength: nResponse.contentLength(),
+                                    content: new HttpsResponseLegacy(nResponse, tag, opts.url, resume),
+                                    contentLength,
                                     statusCode,
                                     reason: message,
                                     get headers() {

@@ -1,6 +1,17 @@
 import { File, ImageSource, Utils } from '@nativescript/core';
 import { CacheOptions, HttpsFormDataParam, HttpsRequest, HttpsRequestOptions, HttpsResponse, HttpsSSLPinningOptions, HttpsResponseLegacy as IHttpsResponseLegacy } from '.';
-import { HttpResponseEncoding, getFilenameFromUrl, getForceCacheMaxAge, parseJSON } from './request.common';
+import {
+    HttpResponseEncoding,
+    RESUME_STATE_EXTENSION,
+    clearResumeState,
+    getFilenameFromUrl,
+    getForceCacheMaxAge,
+    getResumeRequest,
+    offsetProgress,
+    parseJSON,
+    removeIfExists,
+    startResumeDownload
+} from './request.common';
 export { HttpResponseEncoding, addInterceptor, addNetworkInterceptor } from './request.common';
 
 let cache: NSURLCache;
@@ -107,10 +118,102 @@ function getWillCacheState(sessionManager: AFHTTPSessionManager) {
 // NSURLSession looks up its delegate's methods when it is created: a block set after the first task is never called
 getWillCacheState(manager);
 
+type DataBlock = (session: NSURLSession, task: NSURLSessionDataTask, data: NSData) => void;
+interface ResumeWriter {
+    file: string;
+    // size of the partial file the request asked to go on from
+    offset: number;
+    // set by the first bytes of the body: what the response means for the file
+    started?: { append: boolean; offset: number; contentLength: number };
+    // the body is not the file (error status)
+    ignored?: boolean;
+    handle?: NSFileHandle;
+    error?: Error;
+}
+interface ResumeState {
+    // taskIdentifier -> tasks made with `resumeFile`
+    writers: Map<number, ResumeWriter>;
+    // block set by the app with `getManager().setDataTaskDidReceiveDataBlock`
+    userBlock?: DataBlock;
+}
+const resumeStates = new WeakMap<AFHTTPSessionManager, ResumeState>();
+
+function getResponseHeaders(response: NSHTTPURLResponse) {
+    const headers: { [k: string]: string } = {};
+    response.allHeaderFields?.enumerateKeysAndObjectsUsingBlock((key: string, value: string) => (headers[key] = value));
+    return headers;
+}
+
+function writeResumeData(writer: ResumeWriter, task: NSURLSessionDataTask, data: NSData) {
+    if (writer.error || writer.ignored) {
+        return;
+    }
+    try {
+        if (!writer.handle) {
+            const response = task.response as NSHTTPURLResponse;
+            writer.started = startResumeDownload(writer.file, writer.offset, response.statusCode, getResponseHeaders(response), response.expectedContentLength);
+            if (!writer.started) {
+                writer.ignored = true;
+                return;
+            }
+            if (!File.exists(writer.file)) {
+                NSFileManager.defaultManager.createFileAtPathContentsAttributes(writer.file, null, null);
+            }
+            writer.handle = NSFileHandle.fileHandleForWritingToURLError(NSURL.fileURLWithPath(writer.file));
+            writer.handle.seekToEndOfFile();
+        }
+        writer.handle.writeDataError(data);
+    } catch (error) {
+        // the failure of the task reports it
+        writer.error = error;
+        task.cancel();
+    }
+}
+
+function closeResumeWriter(sessionManager: AFHTTPSessionManager, task: NSURLSessionTask) {
+    const writers = resumeStates.get(sessionManager)?.writers;
+    const writer = writers?.get(task.taskIdentifier);
+    if (writer) {
+        writers.delete(task.taskIdentifier);
+        if (writer.handle) {
+            writer.handle.closeAndReturnError();
+            writer.handle = null;
+        }
+    }
+    return writer;
+}
+
+/**
+ * The manager has a single did-receive-data block: ours is installed once and writes the body of the `resumeFile` tasks to their file.
+ * The app's own block, set later through the manager, is kept and called for every task.
+ */
+function getResumeState(sessionManager: AFHTTPSessionManager) {
+    let state = resumeStates.get(sessionManager);
+    if (!state) {
+        const currentState: ResumeState = { writers: new Map() };
+        state = currentState;
+        resumeStates.set(sessionManager, currentState);
+        const setNativeBlock = sessionManager.setDataTaskDidReceiveDataBlock;
+        setNativeBlock.call(sessionManager, (session, task, data) => {
+            const writer = currentState.writers.get(task.taskIdentifier);
+            if (writer) {
+                writeResumeData(writer, task, data);
+            }
+            currentState.userBlock?.(session, task, data);
+        });
+        sessionManager.setDataTaskDidReceiveDataBlock = (block) => {
+            currentState.userBlock = block;
+        };
+    }
+    return state;
+}
+getResumeState(manager);
+
 export function enableSSLPinning(options: HttpsSSLPinningOptions) {
     const url = NSURL.URLWithString(options.host);
     manager = AFHTTPSessionManager.alloc().initWithSessionConfiguration(configuration).initWithBaseURL(url);
     getWillCacheState(manager);
+    getResumeState(manager);
     if (!policies.secure) {
         policies.secure = AFSecurityPolicy.policyWithPinningMode(AFSSLPinningMode.PublicKey);
         policies.secure.allowInvalidCertificates = Utils.isDefined(options.allowInvalidCertificates) ? options.allowInvalidCertificates : false;
@@ -195,7 +298,9 @@ class HttpsResponseLegacy implements IHttpsResponseLegacy {
     constructor(
         private data: NSDictionary<string, any> & NSData & NSArray<any>,
         public contentLength,
-        private url: string
+        private url: string,
+        // the body went to this file
+        private resumeFile?: string
     ) {}
     toArrayBufferAsync(): Promise<ArrayBuffer> {
         throw new Error('Method not implemented.');
@@ -291,11 +396,14 @@ class HttpsResponseLegacy implements IHttpsResponseLegacy {
     }
     file: File;
     async toFile(destinationFilePath?: string): Promise<File> {
-        if (!this.data) {
-            return Promise.resolve(null);
-        }
         if (this.file) {
             return Promise.resolve(this.file);
+        }
+        if (this.resumeFile) {
+            return this.resumeToFile(destinationFilePath || getFilenameFromUrl(this.url));
+        }
+        if (!this.data) {
+            return Promise.resolve(null);
         }
         const r = await new Promise<File>((resolve, reject) => {
             if (!destinationFilePath) {
@@ -317,6 +425,18 @@ class HttpsResponseLegacy implements IHttpsResponseLegacy {
         });
         this.file = r;
         return r;
+    }
+    private resumeToFile(destinationFilePath: string) {
+        if (this.resumeFile !== destinationFilePath) {
+            removeIfExists(destinationFilePath);
+            NSFileManager.defaultManager.moveItemAtURLToURLError(NSURL.fileURLWithPath(this.resumeFile), NSURL.fileURLWithPath(destinationFilePath));
+            if (!File.exists(destinationFilePath)) {
+                throw new Error(`cannot move ${this.resumeFile} to ${destinationFilePath}`);
+            }
+        }
+        removeIfExists(this.resumeFile + RESUME_STATE_EXTENSION);
+        this.file = File.fromPath(destinationFilePath);
+        return this.file;
     }
 }
 
@@ -437,7 +557,18 @@ export function getCookie(key: string) {
 }
 export function createRequest(opts: HttpsRequestOptions, useLegacy: boolean = true): HttpsRequest {
     const type = opts.headers && opts.headers['Content-Type'] ? opts.headers['Content-Type'] : 'application/json';
-    if (type.startsWith('application/json')) {
+    let resumeWriter: ResumeWriter;
+    let resumeHeaders: { [k: string]: string };
+    if (opts.resumeFile) {
+        if (!useLegacy || (opts.method && opts.method !== 'GET') || type.startsWith('multipart/form-data')) {
+            throw new Error('resumeFile needs a GET request with the legacy response');
+        }
+        const resumeRequest = getResumeRequest(opts.resumeFile);
+        resumeWriter = { file: opts.resumeFile, offset: resumeRequest.offset };
+        resumeHeaders = resumeRequest.headers;
+    }
+    // the file is not JSON, whatever the request asks for
+    if (type.startsWith('application/json') && !resumeWriter) {
         manager.requestSerializer = AFJSONRequestSerializer.serializer();
         manager.responseSerializer = AFJSONResponseSerializer.serializerWithReadingOptions(NSJSONReadingOptions.AllowFragments);
     } else {
@@ -504,13 +635,14 @@ export function createRequest(opts: HttpsRequestOptions, useLegacy: boolean = tr
         }
     }
 
-    const progress = opts.onProgress
+    const onProgress = opts.onProgress && resumeWriter ? offsetProgress(opts.onProgress, () => resumeWriter.started?.offset ?? resumeWriter.offset) : opts.onProgress;
+    const progress = onProgress
         ? (progress: NSProgress) => {
               if (opts.progressOnMainThread === false || (opts.progressOnMainThread === undefined && opts.responseOnMainThread === false)) {
-                  opts.onProgress(progress.completedUnitCount, progress.totalUnitCount);
+                  onProgress(progress.completedUnitCount, progress.totalUnitCount);
               } else {
                   Utils.dispatchToMainThread(() => {
-                      opts.onProgress(progress.completedUnitCount, progress.totalUnitCount);
+                      onProgress(progress.completedUnitCount, progress.totalUnitCount);
                   });
               }
           }
@@ -532,9 +664,14 @@ export function createRequest(opts: HttpsRequestOptions, useLegacy: boolean = tr
             const success = function (task: NSURLSessionDataTask, data?: any) {
                 clearRunningRequest();
                 untrackTask(task);
+                if (resumeWriter) {
+                    closeResumeWriter(manager, task);
+                }
                 // TODO: refactor this code with failure one.
-                const contentLength = task.countOfBytesReceived;
-                const content = useLegacy ? new HttpsResponseLegacy(data, contentLength, opts.url) : getData(data);
+                // the body of a `resumeFile` is in the file, not in `data`
+                const resumed = resumeWriter?.started;
+                const contentLength = resumed ? resumed.contentLength : task.countOfBytesReceived;
+                const content = useLegacy ? new HttpsResponseLegacy(resumed ? null : data, contentLength, opts.url, resumed ? resumeWriter.file : undefined) : getData(data);
                 let getHeaders = () => ({});
                 const sendi = {
                     content,
@@ -566,6 +703,16 @@ export function createRequest(opts: HttpsRequestOptions, useLegacy: boolean = tr
             const failure = function (task: NSURLSessionDataTask, error: any) {
                 clearRunningRequest();
                 untrackTask(task);
+                if (resumeWriter) {
+                    // what was received stays in the file for the next request
+                    closeResumeWriter(manager, task);
+                    if (resumeWriter.error) {
+                        return reject(resumeWriter.error);
+                    }
+                    if ((task.response as NSHTTPURLResponse)?.statusCode === 416) {
+                        clearResumeState(resumeWriter.file);
+                    }
+                }
                 AFFailure(resolve, reject, task, error, useLegacy, opts.url);
             };
             if (type.startsWith('multipart/form-data')) {
@@ -668,7 +815,24 @@ export function createRequest(opts: HttpsRequestOptions, useLegacy: boolean = tr
                 } else if (typeof opts.content === 'string') {
                     dict = NSJSONSerialization.JSONObjectWithDataOptionsError(NSString.stringWithString(opts.content).dataUsingEncoding(NSUTF8StringEncoding), 0 as any);
                 }
-                task = manager.dataTaskWithHTTPMethodURLStringParametersHeadersUploadProgressDownloadProgressSuccessFailure(opts.method, opts.url, dict, headers, progress, progress, success, failure);
+                let requestHeaders = headers;
+                if (resumeHeaders) {
+                    requestHeaders = headers || NSMutableDictionary.dictionary();
+                    Object.keys(resumeHeaders).forEach((key) => requestHeaders.setValueForKey(resumeHeaders[key], key));
+                }
+                task = manager.dataTaskWithHTTPMethodURLStringParametersHeadersUploadProgressDownloadProgressSuccessFailure(
+                    opts.method,
+                    opts.url,
+                    dict,
+                    requestHeaders,
+                    progress,
+                    progress,
+                    success,
+                    failure
+                );
+                if (resumeWriter) {
+                    getResumeState(manager).writers.set(task.taskIdentifier, resumeWriter);
+                }
                 trackTask(task);
                 task.resume();
             }

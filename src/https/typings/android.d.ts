@@ -27,6 +27,7 @@ declare namespace com {
                 toImageAsync(callback: OkHttpResponse.OkHttpResponseAsyncCallback);
                 toFile();
                 toFileAsync(filePath: string, callback: OkHttpResponse.OkHttpResponseAsyncCallback);
+                toFileAsync(filePath: string, append: boolean, callback: OkHttpResponse.OkHttpResponseAsyncCallback);
 
                 static getBody(response: okhttp3.Response): okhttp3.ResponseBody;
                 static getStatusCode(response: okhttp3.Response): number;

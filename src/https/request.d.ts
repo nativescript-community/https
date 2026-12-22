@@ -87,6 +87,16 @@ export interface HttpsRequestOptions extends HttpRequestOptions {
     forceCacheMaxAge?: number;
 
     /**
+     * Path of a partial file to download into and resume from, for big GET downloads on a flaky connection.
+     * The body is written to this file, and `toFile(destination)` moves it to `destination` once complete.
+     * When the request or the body fails, what was received is kept: calling `request` again with the same `resumeFile` goes on where it stopped
+     * (`contentLength` and `onProgress` then count the bytes already downloaded). If the server cannot tell the file did not change
+     * (no `ETag` / `Last-Modified`) or sends it from the start again, the download simply starts over.
+     * Delete `resumeFile` and `resumeFile + '.resume'` to abandon a download. Needs the legacy response.
+     */
+    resumeFile?: string;
+
+    /**
      * default to true. Android and iOS only store cookies in memory! it will be cleared after an app restart
      */
     cookiesEnabled?: boolean;

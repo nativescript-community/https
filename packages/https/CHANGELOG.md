@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [5.2.0](https://github.com/nativescript-community/https/compare/v5.1.0...v5.2.0) (2026-12-22)
+
+### Features
+
+* resumeFile request option to resume a download ([#116](https://github.com/nativescript-community/https/issues/116)) ([8f872b0](https://github.com/nativescript-community/https/commit/8f872b012b9840d4effcc98987de6ab7c4f02515))
+
 ## [5.1.0](https://github.com/nativescript-community/https/compare/v5.0.1...v5.1.0) (2026-12-20)
 
 ### Features

@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [4.3.0](https://github.com/nativescript-community/https/compare/v4.2.0...v4.3.0) (2026-12-22)
+
+### Features
+
+* resumeFile request option to resume a download ([#115](https://github.com/nativescript-community/https/issues/115)) ([472d1fb](https://github.com/nativescript-community/https/commit/472d1fb18a7258b7f36557b02b35d29a18ab1ba1))
+
 ## [4.2.0](https://github.com/nativescript-community/https/compare/v4.1.36...v4.2.0) (2026-12-20)
 
 ### Features

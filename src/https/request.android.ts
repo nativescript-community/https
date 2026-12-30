@@ -69,6 +69,8 @@ export function getManager() {
 // every single property
 let _timeout = 10;
 let _cookiesEnabled = true;
+// the runtime lets the JS side of a callback created in JS go once nothing references it: keep it until OkHttp called it
+const liveCallbacks = new Set<any>();
 
 interface ResumeInfo {
     file: string;
@@ -101,23 +103,19 @@ class HttpsResponseLegacy implements IHttpsResponseLegacy {
         }
     }
     getCallback(resolve, reject) {
-        return new com.nativescript.https.OkHttpResponse.OkHttpResponseAsyncCallback({
-            onBitmap(res) {
-                resolve(new ImageSource(res));
-            },
-            onString(res) {
-                resolve(res);
-            },
-            onByteArray(res) {
-                resolve((ArrayBuffer as any).from(res));
-            },
-            onFile(res) {
-                resolve(res);
-            },
-            onException(err) {
-                reject(err);
-            }
+        const done = (settle) => (res) => {
+            liveCallbacks.delete(callback);
+            settle(res);
+        };
+        const callback = new com.nativescript.https.OkHttpResponse.OkHttpResponseAsyncCallback({
+            onBitmap: done((res) => resolve(new ImageSource(res))),
+            onString: done(resolve),
+            onByteArray: done((res) => resolve((ArrayBuffer as any).from(res))),
+            onFile: done(resolve),
+            onException: done(reject)
         });
+        liveCallbacks.add(callback);
+        return callback;
     }
 
     // cache it because asking it again wont work as the socket is closed
@@ -675,84 +673,86 @@ export function createRequest(opts: HttpsRequestOptions, useLegacy: boolean = tr
         nativeRequest: call,
         cancel: () => cancelRequest(tag, client),
         run(resolve, reject) {
-            call.enqueue(
-                new okhttp3.Callback({
-                    onResponse(call, response) {
-                        delete runningClients[tag];
-                        if (!OkHttpResponse) {
-                            OkHttpResponse = com.nativescript.https.OkHttpResponse;
-                        }
-                        try {
-                            const responseBody = OkHttpResponse.getBody(response);
-                            const message = OkHttpResponse.getMessage(response);
-                            const statusCode = OkHttpResponse.getStatusCode(response);
-                            const getHeaders = function () {
-                                if (response) {
-                                    const heads = OkHttpResponse.getHeaders(response);
-                                    return JSON.parse(heads);
-                                }
-                            };
-                            if (useLegacy) {
-                                const nResponse = new OkHttpResponse(responseBody);
-                                let resume: ResumeInfo;
-                                let contentLength = nResponse.contentLength();
-                                if (opts.resumeFile) {
-                                    try {
-                                        const started = startResumeDownload(opts.resumeFile, resumeOffset, statusCode, getHeaders(), contentLength);
-                                        if (started) {
-                                            resume = { file: opts.resumeFile, offset: started.offset, append: started.append };
-                                            contentLength = started.contentLength;
-                                        }
-                                    } catch (resumeError) {
-                                        responseBody.close();
-                                        throw resumeError;
+            const callback = new okhttp3.Callback({
+                onResponse(call, response) {
+                    liveCallbacks.delete(callback);
+                    delete runningClients[tag];
+                    if (!OkHttpResponse) {
+                        OkHttpResponse = com.nativescript.https.OkHttpResponse;
+                    }
+                    try {
+                        const responseBody = OkHttpResponse.getBody(response);
+                        const message = OkHttpResponse.getMessage(response);
+                        const statusCode = OkHttpResponse.getStatusCode(response);
+                        const getHeaders = function () {
+                            if (response) {
+                                const heads = OkHttpResponse.getHeaders(response);
+                                return JSON.parse(heads);
+                            }
+                        };
+                        if (useLegacy) {
+                            const nResponse = new OkHttpResponse(responseBody);
+                            let resume: ResumeInfo;
+                            let contentLength = nResponse.contentLength();
+                            if (opts.resumeFile) {
+                                try {
+                                    const started = startResumeDownload(opts.resumeFile, resumeOffset, statusCode, getHeaders(), contentLength);
+                                    if (started) {
+                                        resume = { file: opts.resumeFile, offset: started.offset, append: started.append };
+                                        contentLength = started.contentLength;
                                     }
+                                } catch (resumeError) {
+                                    responseBody.close();
+                                    throw resumeError;
                                 }
-                                if (opts.responseOnMainThread === false) {
-                                    nResponse.runOnMainThread = false;
-                                }
-                                if (opts.progressOnMainThread === false || (opts.progressOnMainThread === undefined && opts.responseOnMainThread === false)) {
-                                    nResponse.runProgressOnMainThread = false;
-                                }
-                                if (opts.onProgress) {
-                                    nResponse.progressCallback = new OkHttpResponse.OkHttpResponseProgressCallback({
-                                        onProgress: offsetProgress(opts.onProgress, () => resume?.offset ?? 0)
-                                    });
-                                }
-
-                                resolve({
-                                    response,
-                                    content: new HttpsResponseLegacy(nResponse, tag, opts.url, resume),
-                                    contentLength,
-                                    statusCode,
-                                    reason: message,
-                                    get headers() {
-                                        return getHeaders();
-                                    }
-                                });
-                            } else {
-                                resolve({
-                                    response,
-                                    content: responseBody.string(),
-                                    contentLength: responseBody.contentLength(),
-                                    reason: message,
-                                    statusCode,
-                                    get headers() {
-                                        return getHeaders();
-                                    }
+                            }
+                            if (opts.responseOnMainThread === false) {
+                                nResponse.runOnMainThread = false;
+                            }
+                            if (opts.progressOnMainThread === false || (opts.progressOnMainThread === undefined && opts.responseOnMainThread === false)) {
+                                nResponse.runProgressOnMainThread = false;
+                            }
+                            if (opts.onProgress) {
+                                nResponse.progressCallback = new OkHttpResponse.OkHttpResponseProgressCallback({
+                                    onProgress: offsetProgress(opts.onProgress, () => resume?.offset ?? 0)
                                 });
                             }
-                        } catch (error) {
-                            delete runningClients[tag];
-                            reject(error);
+
+                            resolve({
+                                response,
+                                content: new HttpsResponseLegacy(nResponse, tag, opts.url, resume),
+                                contentLength,
+                                statusCode,
+                                reason: message,
+                                get headers() {
+                                    return getHeaders();
+                                }
+                            });
+                        } else {
+                            resolve({
+                                response,
+                                content: responseBody.string(),
+                                contentLength: responseBody.contentLength(),
+                                reason: message,
+                                statusCode,
+                                get headers() {
+                                    return getHeaders();
+                                }
+                            });
                         }
-                    },
-                    onFailure(task, error) {
+                    } catch (error) {
                         delete runningClients[tag];
                         reject(error);
                     }
-                })
-            );
+                },
+                onFailure(task, error) {
+                    liveCallbacks.delete(callback);
+                    delete runningClients[tag];
+                    reject(error);
+                }
+            });
+            liveCallbacks.add(callback);
+            call.enqueue(callback);
         }
     };
 }

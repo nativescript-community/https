@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [4.3.1](https://github.com/nativescript-community/https/compare/v4.3.0...v4.3.1) (2026-12-31)
+
+### Bug Fixes
+
+* **android:** keep the okhttp callbacks referenced until they are called ([#118](https://github.com/nativescript-community/https/issues/118)) ([ba8498f](https://github.com/nativescript-community/https/commit/ba8498ffe48e52e70bdb537cc5844faf02f87392))
+
 ## [4.3.0](https://github.com/nativescript-community/https/compare/v4.2.0...v4.3.0) (2026-12-22)
 
 ### Features

@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [5.2.1](https://github.com/nativescript-community/https/compare/v5.2.0...v5.2.1) (2026-12-31)
+
+### Bug Fixes
+
+* **android:** keep the okhttp callbacks referenced until they are called ([#117](https://github.com/nativescript-community/https/issues/117)) ([02f8b1b](https://github.com/nativescript-community/https/commit/02f8b1bfe44128adfa35d13a2b4e2bdd44817503))
+
 ## [5.2.0](https://github.com/nativescript-community/https/compare/v5.1.0...v5.2.0) (2026-12-22)
 
 ### Features

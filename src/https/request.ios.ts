@@ -505,6 +505,24 @@ export function clearCookies() {
         storage.deleteCookie(cookie);
     });
 }
+// A body the JSON path below can not carry: a file, raw bytes or text that is not JSON (XML, form-urlencoded...). Any method but GET/HEAD uploads it as is, like PUT.
+function hasRawBody(opts: HttpsRequestOptions) {
+    if (opts.method === 'GET' || opts.method === 'HEAD') {
+        return false;
+    }
+    if (opts.body instanceof File || opts.content instanceof NSData) {
+        return true;
+    }
+    if (typeof opts.body === 'string') {
+        try {
+            JSON.parse(opts.body);
+        } catch (error) {
+            return true;
+        }
+    }
+    return false;
+}
+
 export function createRequest(opts: HttpsRequestOptions): HttpsRequest {
     const type = opts.headers?.['Content-Type'] ?? 'application/json';
     if (type.startsWith('application/json')) {
@@ -786,7 +804,7 @@ export function createRequest(opts: HttpsRequestOptions): HttpsRequest {
                     default:
                         throw new Error('method_not_supported_multipart');
                 }
-            } else if (opts.method === 'PUT') {
+            } else if (opts.method === 'PUT' || hasRawBody(opts)) {
                 if (opts.body instanceof File) {
                     const request = createNSRequest(opts.url);
                     request.HTTPMethod = opts.method;

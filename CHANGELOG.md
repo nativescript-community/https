@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [5.2.2](https://github.com/nativescript-community/https/compare/v5.2.1...v5.2.2) (2027-01-01)
+
+### Bug Fixes
+
+* **ios:** send a raw body with any method, not only PUT ([#119](https://github.com/nativescript-community/https/issues/119)) ([63f0e7b](https://github.com/nativescript-community/https/commit/63f0e7bc3eba1a62d66bcbac98760edc0958b35b))
+
 ## [5.2.1](https://github.com/nativescript-community/https/compare/v5.2.0...v5.2.1) (2026-12-31)
 
 ### Bug Fixes
